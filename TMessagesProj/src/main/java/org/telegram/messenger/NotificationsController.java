@@ -115,6 +115,8 @@ public class NotificationsController extends BaseController implements Notificat
     private static NotificationManagerCompat notificationManager = null;
     private static NotificationManager systemNotificationManager = null;
     private final LongSparseArray<Integer> pushDialogs = new LongSparseArray<>();
+    // On notificationsQueue, each unread topic maps to whether it has an unread mention.
+    private final LongSparseArray<LongSparseArray<Boolean>> unreadForumTopics = new LongSparseArray<>();
     private final LongSparseArray<Integer> wearNotificationsIds = new LongSparseArray<>();
     private final LongSparseArray<Integer> lastWearNotifiedMessageId = new LongSparseArray<>();
     private final LongSparseArray<Integer> pushDialogsOverrideMention = new LongSparseArray<>();
@@ -254,6 +256,8 @@ public class NotificationsController extends BaseController implements Notificat
 
         AndroidUtilities.runOnUIThread(() -> {
             getNotificationCenter().addObserver(this, NotificationCenter.fileLoaded);
+            getNotificationCenter().addObserver(this, NotificationCenter.topicsDidLoaded);
+            getNotificationCenter().addObserver(this, NotificationCenter.notificationsSettingsUpdated);
         });
     }
 
@@ -449,6 +453,7 @@ public class NotificationsController extends BaseController implements Notificat
             pushMessagesDict.clear();
             fcmRandomMessagesDict.clear();
             pushDialogs.clear();
+            unreadForumTopics.clear();
             wearNotificationsIds.clear();
             lastWearNotifiedMessageId.clear();
             openedInBubbleDialogs.clear();
@@ -628,6 +633,7 @@ public class NotificationsController extends BaseController implements Notificat
                         }
                         if (newCount == 0) {
                             pushDialogs.remove(dialogId);
+                            unreadForumTopics.remove(dialogId);
                             pushDialogsOverrideMention.remove(dialogId);
                         }
 
@@ -727,6 +733,7 @@ public class NotificationsController extends BaseController implements Notificat
                 }
                 if (newCount == 0) {
                     pushDialogs.remove(dialogId);
+                    unreadForumTopics.remove(dialogId);
                     pushDialogsOverrideMention.remove(dialogId);
                 }
             }
@@ -1433,6 +1440,17 @@ public class NotificationsController extends BaseController implements Notificat
     }
 
     private void appendMessage(MessageObject messageObject) {
+        long dialogId = messageObject.getDialogId();
+        if (dialogId < 0 && !messageObject.isReactionPush && !messageObject.isStoryReactionPush && getMessagesController().isForum(dialogId)) {
+            // An accepted notification can arrive before its topic, including FCM messages without a server ID.
+            long topicId = MessageObject.getTopicId(currentAccount, messageObject.messageOwner, true);
+            LongSparseArray<Boolean> unread = unreadForumTopics.get(dialogId);
+            if (unread == null) {
+                unread = new LongSparseArray<>();
+                unreadForumTopics.put(dialogId, unread);
+            }
+            unread.put(topicId, messageObject.messageOwner.mentioned || Boolean.TRUE.equals(unread.get(topicId)));
+        }
         for (int i = 0; i < pushMessages.size(); i++) {
             if (
                 pushMessages.get(i).getId() == messageObject.getId() &&
@@ -1450,6 +1468,11 @@ public class NotificationsController extends BaseController implements Notificat
     }
 
     public void processDialogsUpdateRead(LongSparseIntArray dialogsToUpdate) {
+        for (int i = 0; i < dialogsToUpdate.size(); i++) {
+            if (dialogsToUpdate.valueAt(i) > 0) {
+                updateForumBadgeTopics(dialogsToUpdate.keyAt(i), false);
+            }
+        }
         ArrayList<MessageObject> popupArrayToRemove = new ArrayList<>();
         notificationsQueue.postRunnable(() -> {
             int old_unread_count = total_unread_count;
@@ -1511,6 +1534,7 @@ public class NotificationsController extends BaseController implements Notificat
                 }
                 if (newCount == 0) {
                     pushDialogs.remove(dialogId);
+                    unreadForumTopics.remove(dialogId);
                     pushDialogsOverrideMention.remove(dialogId);
                     for (int a = 0; a < pushMessages.size(); a++) {
                         MessageObject messageObject = pushMessages.get(a);
@@ -1824,7 +1848,7 @@ public class NotificationsController extends BaseController implements Notificat
                         FileLog.e(e);
                     }
                 } else {
-                    count += controller.total_unread_count;
+                    count += controller.getBadgeCountExcludingMutedForums(true);
                 }
             } else {
                 if (controller.showBadgeMuted) {
@@ -1846,11 +1870,92 @@ public class NotificationsController extends BaseController implements Notificat
                         FileLog.e(e, false);
                     }
                 } else {
-                    count += controller.pushDialogs.size();
+                    count += controller.getBadgeCountExcludingMutedForums(false);
                 }
             }
         }
         return count;
+    }
+
+    private int getBadgeCountExcludingMutedForums(boolean countMessages) {
+        int count = countMessages ? total_unread_count : pushDialogs.size();
+        SharedPreferences preferences = getAccountInstance().getNotificationsSettings();
+        for (int i = 0; i < pushDialogs.size(); i++) {
+            long dialogId = pushDialogs.keyAt(i);
+            if (dialogId >= 0 || !getMessagesController().isForum(dialogId)
+                    || (countMessages && (pushDialogs.valueAt(i) <= 0 || getMessagesController().isCommunity(dialogId)))) {
+                continue;
+            }
+            int override = getNotifyOverride(preferences, dialogId, 0);
+            if ((override == 2 || override == -1 && !isGlobalNotificationsEnabled(dialogId, false, false))
+                    && !hasForumBadgeException(preferences, dialogId)) {
+                // A forum contributes one even in message-count mode.
+                count--;
+            }
+        }
+        return Math.max(0, count);
+    }
+
+    private boolean hasForumBadgeException(SharedPreferences preferences, long dialogId) {
+        LongSparseArray<Boolean> topics = unreadForumTopics.get(dialogId);
+        for (int i = 0; topics != null && i < topics.size(); i++) {
+            if (topics.valueAt(i)) {
+                return true;
+            }
+            int override = getNotifyOverride(preferences, dialogId, topics.keyAt(i));
+            if (override != -1 && override != 2) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void updateForumBadgeTopics(long dialogId, boolean refresh) {
+        if (dialogId >= 0 || !getMessagesController().isForum(dialogId)) {
+            return;
+        }
+        ArrayList<TLRPC.TL_forumTopic> topics = getMessagesController().getTopicsController().getTopics(-dialogId);
+        if (topics == null) {
+            return;
+        }
+        // Copy counters on the UI thread. A partial read can leave the forum's dialog count unchanged.
+        LongSparseArray<Boolean> changes = new LongSparseArray<>();
+        // Dialog updates can precede topic updates. Only a topic refresh can clear a newer push.
+        boolean complete = refresh && getMessagesController().getTopicsController().endIsReached(-dialogId);
+        for (TLRPC.TL_forumTopic topic : topics) {
+            if (topic.unread_count > 0 || topic.unread_mentions_count > 0) {
+                changes.put(topic.id, topic.unread_mentions_count > 0);
+            } else if (refresh && !complete) {
+                changes.put(topic.id, null);
+            }
+        }
+        notificationsQueue.postRunnable(() -> {
+            LongSparseArray<Boolean> unread = unreadForumTopics.get(dialogId);
+            if (complete) {
+                unread = changes;
+            } else {
+                if (unread == null) {
+                    unread = new LongSparseArray<>();
+                }
+                for (int i = 0; i < changes.size(); i++) {
+                    long topicId = changes.keyAt(i);
+                    Boolean mentioned = changes.valueAt(i);
+                    if (mentioned == null) {
+                        unread.remove(topicId);
+                    } else if (refresh || mentioned || unread.get(topicId) == null) {
+                        unread.put(topicId, mentioned);
+                    }
+                }
+            }
+            if (unread.size() == 0) {
+                unreadForumTopics.remove(dialogId);
+            } else {
+                unreadForumTopics.put(dialogId, unread);
+            }
+            if (refresh && showBadgeNumber && !showBadgeMuted && pushDialogs.get(dialogId) != null) {
+                setBadge(getTotalAllUnreadCount());
+            }
+        });
     }
 
     public void updateBadge() {
@@ -3389,7 +3494,11 @@ public class NotificationsController extends BaseController implements Notificat
 
     @Override
     public void didReceivedNotification(int id, int account, Object... args) {
-        if (id == NotificationCenter.fileLoaded) {
+        if (id == NotificationCenter.topicsDidLoaded) {
+            updateForumBadgeTopics(-(long) args[0], true);
+        } else if (id == NotificationCenter.notificationsSettingsUpdated && showBadgeNumber && !showBadgeMuted) {
+            updateBadge();
+        } else if (id == NotificationCenter.fileLoaded) {
             String path = (String) args[0];
             notificationsQueue.postRunnable(() -> {
                 if (pendingVoiceLoads.remove(path)) {
@@ -6332,6 +6441,9 @@ public class NotificationsController extends BaseController implements Notificat
 
     public void setGlobalNotificationsEnabled(int type, int time) {
         getAccountInstance().getNotificationsSettings().edit().putInt(getGlobalNotificationsKey(type), time).commit();
+        if (type == TYPE_GROUP && showBadgeNumber && !showBadgeMuted) {
+            updateBadge();
+        }
         updateServerNotificationsSettings(type);
         getMessagesStorage().updateMutedDialogsFiltersCounters();
         deleteNotificationChannelGlobal(type);
